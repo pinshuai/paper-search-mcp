@@ -2,9 +2,9 @@ from typing import List, Optional
 from datetime import datetime
 import os
 import requests
-from bs4 import BeautifulSoup
 import time
 import random
+import urllib.parse
 from ..paper import Paper
 from ..utils import extract_doi
 from .base import PaperSource
@@ -27,7 +27,10 @@ class SemanticSearcher(PaperSource):
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
     ]
 
+    MIN_REQUEST_INTERVAL = 1.0  # Semantic Scholar: 1 req/sec cumulative across all endpoints
+
     def __init__(self):
+        self._last_request_time = 0.0
         self._setup_session()
 
     def _setup_session(self):
@@ -138,6 +141,14 @@ class SemanticSearcher(PaperSource):
                 categories=categories,
                 doi=doi,
                 citations=item.get("citationCount", 0),
+                extra={
+                    "year": item.get("year"),
+                    "journal": (
+                        (item.get("publicationVenue") or {}).get("name")
+                        or (item.get("journal") or {}).get("name")
+                        or ""
+                    ),
+                },
             )
 
         except Exception as e:
@@ -169,6 +180,11 @@ class SemanticSearcher(PaperSource):
 
         for attempt in range(max_retries):
             try:
+                elapsed = time.monotonic() - self._last_request_time
+                if elapsed < self.MIN_REQUEST_INTERVAL:
+                    time.sleep(self.MIN_REQUEST_INTERVAL - elapsed)
+                self._last_request_time = time.monotonic()
+
                 headers = {"x-api-key": api_key} if api_key else {}
                 url = f"{self.SEMANTIC_BASE_URL}/{path}"
                 response = self.session.get(
@@ -506,7 +522,10 @@ class SemanticSearcher(PaperSource):
                 "fields": ",".join(fields),
             }
 
-            response = self.request_api(f"paper/{paper_id}", params)
+            # URL-encode the paper_id so slashes in DOIs (e.g. DOI:10.5194/hess-...)
+            # are encoded as %2F rather than treated as path separators.
+            encoded_id = urllib.parse.quote(paper_id, safe=":")
+            response = self.request_api(f"paper/{encoded_id}", params)
 
             # Check for errors
             if isinstance(response, dict) and "error" in response:
@@ -534,6 +553,73 @@ class SemanticSearcher(PaperSource):
         except Exception as e:
             logger.error(f"Error fetching paper details for {paper_id}: {e}")
             return None
+
+
+    def get_references(self, paper_id: str, max_results: int = 100) -> List[Paper]:
+        """
+        Fetch papers referenced by the given paper (what this paper cites).
+
+        Args:
+            paper_id: Semantic Scholar paper identifier (SS ID, DOI:, ARXIV:, etc.)
+            max_results: Maximum number of reference papers to return.
+
+        Returns:
+            List[Paper]: Referenced papers with metadata including year and citation count.
+        """
+        papers = []
+        fields = "title,year,citationCount,externalIds,authors,url,publicationDate,abstract,fieldsOfStudy,publicationVenue"
+        params = {"fields": fields, "limit": min(max_results, 1000)}
+        try:
+            encoded_id = urllib.parse.quote(paper_id, safe=":")
+            response = self.request_api(f"paper/{encoded_id}/references", params)
+            if isinstance(response, dict) and "error" in response:
+                logger.error(f"Semantic Scholar references error: {response.get('message')}")
+                return papers
+            if not hasattr(response, "status_code") or response.status_code != 200:
+                logger.error(f"References fetch failed with status {getattr(response, 'status_code', 'unknown')}")
+                return papers
+            for row in response.json().get("data", []):
+                cited = row.get("citedPaper")
+                if cited:
+                    paper = self._parse_paper(cited)
+                    if paper:
+                        papers.append(paper)
+        except Exception as e:
+            logger.error(f"Error fetching references for {paper_id}: {e}")
+        return papers[:max_results]
+
+    def get_citations(self, paper_id: str, max_results: int = 100) -> List[Paper]:
+        """
+        Fetch papers that cite the given paper.
+
+        Args:
+            paper_id: Semantic Scholar paper identifier (SS ID, DOI:, ARXIV:, etc.)
+            max_results: Maximum number of citing papers to return.
+
+        Returns:
+            List[Paper]: Citing papers with metadata including year and citation count.
+        """
+        papers = []
+        fields = "title,year,citationCount,externalIds,authors,url,publicationDate,abstract,fieldsOfStudy,publicationVenue"
+        params = {"fields": fields, "limit": min(max_results, 1000)}
+        try:
+            encoded_id = urllib.parse.quote(paper_id, safe=":")
+            response = self.request_api(f"paper/{encoded_id}/citations", params)
+            if isinstance(response, dict) and "error" in response:
+                logger.error(f"Semantic Scholar citations error: {response.get('message')}")
+                return papers
+            if not hasattr(response, "status_code") or response.status_code != 200:
+                logger.error(f"Citations fetch failed with status {getattr(response, 'status_code', 'unknown')}")
+                return papers
+            for row in response.json().get("data", []):
+                citing = row.get("citingPaper")
+                if citing:
+                    paper = self._parse_paper(citing)
+                    if paper:
+                        papers.append(paper)
+        except Exception as e:
+            logger.error(f"Error fetching citations for {paper_id}: {e}")
+        return papers[:max_results]
 
 
 if __name__ == "__main__":

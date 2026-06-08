@@ -52,3 +52,8 @@ paper-search = "paper_search_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["paper_search_mcp"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]

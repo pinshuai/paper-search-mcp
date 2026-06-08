@@ -29,10 +29,9 @@ from .academic_platforms.unpaywall import UnpaywallResolver, UnpaywallSearcher
 from .academic_platforms.zenodo import ZenodoSearcher
 from .academic_platforms.hal import HALSearcher
 from .academic_platforms.ssrn import SSRNSearcher
-from .utils import extract_doi
+from .citation_map import build_citation_map, render_citation_map_html
 
 # from .academic_platforms.hub import SciHubSearcher
-from .paper import Paper
 
 # Initialize MCP server
 mcp = FastMCP("paper_search_server")
@@ -664,6 +663,75 @@ async def read_semantic_paper(paper_id: str, save_path: str = "./downloads") -> 
     except Exception as e:
         print(f"Error reading paper {paper_id}: {e}")
         return ""
+
+
+@mcp.tool()
+async def generate_citation_map(
+    paper_id: str,
+    source: str = "openalex",
+    max_references: int = 50,
+    max_citations: int = 50,
+    output_path: str = "",
+) -> str:
+    """Generate an interactive citation map HTML page for a single paper.
+
+    Fetches the paper's references (papers it cites) and citations (papers that
+    cite it), then renders a self-contained HTML file with an SVG scatter plot.
+    X-axis = publication year; Y-axis = citation count (sqrt-compressed);
+    circle size scales with total citations received. The selected paper appears
+    as a dark filled circle; references are blue outlines; citing papers are
+    coral outlines. Hover for details, click to open in browser, scroll/drag to
+    pan and zoom. No internet connection required to view the output.
+
+    Args:
+        paper_id: Paper identifier accepted by the chosen source.
+            Semantic Scholar: SS ID, DOI:<doi>, ARXIV:<id>, MAG:<id>, etc.
+            OpenAlex: OpenAlex ID (e.g. "W2741809807"), bare DOI ("10.xxx/yyy"),
+                      or full DOI URL.
+        source: Data source — "openalex" (OpenAlex, default; broader citation
+                coverage) or "semantic" (Semantic Scholar).
+        max_references: Maximum number of reference papers to fetch (default 50).
+        max_citations: Maximum number of citing papers to fetch (default 50).
+        output_path: Where to write the HTML file. Defaults to
+                     ./downloads/citation_map_<paper_id>.html.
+    Returns:
+        Absolute path to the generated HTML file, or an error message.
+    """
+    _SOURCES = {
+        "semantic": semantic_searcher,
+        "openalex": openalex_searcher,
+    }
+    source_key = source.strip().lower()
+    if source_key not in _SOURCES:
+        return (
+            f"Unknown source {source!r}. "
+            f"Valid values: {', '.join(_SOURCES)}."
+        )
+    searcher = _SOURCES[source_key]
+
+    if not output_path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", paper_id)[:60]
+        output_path = os.path.join(
+            "downloads", f"citation_map_{safe_id}.html"
+        )
+
+    def _run() -> str:
+        graph = build_citation_map(
+            searcher,
+            paper_id,
+            max_references=max_references,
+            max_citations=max_citations,
+        )
+        return render_citation_map_html(graph, output_path)
+
+    try:
+        path = await asyncio.to_thread(_run)
+        return path
+    except ValueError as exc:
+        return f"Error: {exc}"
+    except Exception as exc:
+        logger.error(f"generate_citation_map failed: {exc}", exc_info=True)
+        return f"Error generating citation map: {exc}"
 
 
 @mcp.tool()
