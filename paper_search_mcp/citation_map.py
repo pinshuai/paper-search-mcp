@@ -22,7 +22,18 @@ Node structure:
     "doi":            str,
     "url":            str,
     "role":           "seed" | "reference" | "citation",
+    "journal":        str,
+    "abstract":       str,
+    "categories":     list[str],             # OpenAlex concepts / S2 fieldsOfStudy
+    "relevance":      float,                 # similarity to seed in [0, 1]
   }
+
+Relevance scoring:
+  When the optional ``semantic`` extra (sentence-transformers) is installed,
+  each neighbor's ``relevance`` is the cosine similarity between its
+  ``title + abstract`` embedding and the seed's.  When the extra is absent (or
+  the model cannot be loaded), it falls back to Jaccard similarity over the
+  shared ``categories`` tags.  The seed always has ``relevance == 1.0``.
 
 The searcher passed to build_citation_map must implement:
   get_paper_details(paper_id) -> Optional[Paper]
@@ -42,6 +53,37 @@ from typing import Any, Dict, List, Optional
 from .paper import Paper
 
 logger = logging.getLogger(__name__)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Relevance-scoring configuration
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Amber-ring threshold for each scoring method.  Cosine similarity from MiniLM
+# lives in a higher range than Jaccard-over-categories, so they need separate
+# calibrated cutoffs.
+_RELEVANCE_THRESHOLD: Dict[str, float] = {
+    "jaccard":  0.25,
+    "semantic": 0.70,
+}
+
+# sentence-transformers model used for semantic relevance.
+_SEMANTIC_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+_semantic_model: Any = None  # module-level singleton; loaded lazily
+
+
+def _get_semantic_model() -> Any:
+    """Lazy-load and cache the sentence-transformer model.
+
+    Returns the model on success.  Raises ``ImportError`` when the
+    ``sentence-transformers`` package is not installed, or propagates any other
+    exception that occurs during model initialisation (e.g. download failure).
+    """
+    global _semantic_model
+    if _semantic_model is None:
+        from sentence_transformers import SentenceTransformer  # noqa: PLC0415
+        _semantic_model = SentenceTransformer(_SEMANTIC_MODEL_NAME)
+    return _semantic_model
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Public API
@@ -119,20 +161,31 @@ def build_citation_map(
         ref_nodes = [n for n in ref_nodes if not _is_seed_duplicate(n)]
         cit_nodes = [n for n in cit_nodes if not _is_seed_duplicate(n)]
 
-    # Compute concept-based relevance of each neighbor relative to the seed.
-    # Jaccard similarity over the shared OpenAlex concept / fieldsOfStudy tags.
-    seed_concepts = frozenset(c.lower() for c in (seed_node.get("categories") or []))
-    seed_node["relevance"] = 1.0
-    for node in ref_nodes + cit_nodes:
-        node_concepts = frozenset(c.lower() for c in (node.get("categories") or []))
-        if seed_concepts and node_concepts:
-            union_len = len(seed_concepts | node_concepts)
-            sim = len(seed_concepts & node_concepts) / union_len
-        else:
-            sim = 0.0
-        node["relevance"] = round(sim, 3)
+    # Compute relevance scores for each neighbor relative to the seed.
+    # Try semantic (sentence-transformer cosine) first; fall back to Jaccard
+    # over category tags when the optional ``[semantic]`` extra is absent or
+    # the model cannot be loaded.
+    neighbors = ref_nodes + cit_nodes
+    try:
+        model = _get_semantic_model()
+        _relevance_semantic(model, seed_node, neighbors)
+        relevance_method = "semantic"
+    except Exception as exc:
+        logger.info(
+            "Semantic relevance unavailable (%s); using category-Jaccard fallback", exc
+        )
+        _relevance_jaccard(seed_node, neighbors)
+        relevance_method = "jaccard"
 
-    return {"seed": seed_node, "references": ref_nodes, "citations": cit_nodes}
+    seed_node["relevance"] = 1.0  # always override after helper runs
+
+    return {
+        "seed": seed_node,
+        "references": ref_nodes,
+        "citations": cit_nodes,
+        "relevance_method": relevance_method,
+        "relevance_threshold": _RELEVANCE_THRESHOLD[relevance_method],
+    }
 
 
 def render_citation_map_html(graph: Dict, output_path: str) -> str:
@@ -156,6 +209,49 @@ def render_citation_map_html(graph: Dict, output_path: str) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 # Internal helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+def _relevance_jaccard(seed_node: Dict, neighbors: List[Dict]) -> None:
+    """Assign relevance scores using Jaccard similarity over category tags.
+
+    ``relevance`` is |intersection| / |union| of the seed's and each
+    neighbor's lowercased ``categories`` set.  When either side has no
+    categories the score is ``0.0``.  Mutates each node dict in place.
+    """
+    seed_concepts = frozenset(c.lower() for c in (seed_node.get("categories") or []))
+    for node in neighbors:
+        node_concepts = frozenset(c.lower() for c in (node.get("categories") or []))
+        if seed_concepts and node_concepts:
+            union_len = len(seed_concepts | node_concepts)
+            sim = len(seed_concepts & node_concepts) / union_len
+        else:
+            sim = 0.0
+        node["relevance"] = round(sim, 3)
+
+
+def _relevance_semantic(model: Any, seed_node: Dict, neighbors: List[Dict]) -> None:
+    """Assign relevance scores using sentence-transformer cosine similarity.
+
+    Encodes ``title + ". " + abstract`` for the seed and all neighbors in a
+    single batch call, then computes cosine similarity of each neighbor against
+    the seed.  Scores are clamped to [0, 1] and rounded to 3 decimal places.
+    Mutates each node dict in place.
+    """
+    from sentence_transformers import util as st_util  # noqa: PLC0415
+
+    def _text(node: Dict) -> str:
+        title = (node.get("title") or "").strip()
+        abstract = (node.get("abstract") or "").strip()
+        return f"{title}. {abstract}" if abstract else title
+
+    texts = [_text(seed_node)] + [_text(n) for n in neighbors]
+    embeddings = model.encode(texts, convert_to_tensor=True, show_progress_bar=False)
+    seed_emb = embeddings[0:1]
+    neighbor_embs = embeddings[1:]
+    scores = st_util.cos_sim(seed_emb, neighbor_embs)[0]  # shape (len(neighbors),)
+    for node, score in zip(neighbors, scores):
+        node["relevance"] = round(max(0.0, float(score)), 3)
+
 
 
 def _paper_to_node(paper: Paper, role: str) -> Dict:
@@ -345,6 +441,10 @@ def _build_html(graph: Dict) -> str:  # noqa: C901 — long but linear
     seed = graph.get("seed") or {}
     ref_nodes: List[Dict] = graph.get("references", [])
     cit_nodes: List[Dict] = graph.get("citations", [])
+    relevance_method: str = graph.get("relevance_method", "jaccard")
+    relevance_threshold: float = graph.get(
+        "relevance_threshold", _RELEVANCE_THRESHOLD.get(relevance_method, 0.25)
+    )
     all_nodes = [seed] + ref_nodes + cit_nodes
 
     # Only nodes with a valid publication year can be plotted
@@ -491,7 +591,7 @@ def _build_html(graph: Dict) -> str:  # noqa: C901 — long but linear
           <circle cx="12" cy="12" r="8" fill="white" stroke="#e2e8f0" stroke-width="1.5"/>
           <circle cx="12" cy="12" r="11" fill="none" stroke="#f6ad55" stroke-width="2"/>
         </svg>
-        <span>Highly relevant</span>
+        <span>Highly relevant ({relevance_method}, &ge;{relevance_threshold})</span>
       </div>
     </div>"""
 
@@ -564,6 +664,7 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
   var TICKS = {ticks_json};
   var BASE = {BASE};
   var SEED_IDX = {seed_idx};
+  var RELEVANCE_THRESHOLD = {relevance_threshold};
 
   var canvas = document.getElementById('citation-canvas');
   var ctx = canvas.getContext('2d');
@@ -628,8 +729,8 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
   function drawNode(i) {{
     var n = NODES[i];
     var cx = scx(n.bx), cy = scy(n.by);
-    // Amber ring for highly-relevant papers (relevance threshold 0.25)
-    if (n.relevance >= 0.25 && n.role !== 'seed') {{
+    // Amber ring for highly-relevant papers (threshold injected from Python)
+    if (n.relevance >= RELEVANCE_THRESHOLD && n.role !== 'seed') {{
       ctx.beginPath();
       ctx.arc(cx, cy, n.r + 4, 0, Math.PI * 2);
       ctx.strokeStyle = '#f6ad55';

@@ -41,6 +41,12 @@ dependencies = [
     "httpx[socks]>=0.28.1",
 ]
 
+[project.optional-dependencies]
+# Semantic relevance scoring for citation maps (title+abstract embeddings).
+# Heavy (pulls in PyTorch); the citation map falls back to category-Jaccard
+# scoring when this extra is not installed.
+semantic = ["sentence-transformers>=2.2.0"]
+
 [project.urls]
 Homepage = "https://github.com/openags/paper-search-mcp"
 Repository = "https://github.com/openags/paper-search-mcp"

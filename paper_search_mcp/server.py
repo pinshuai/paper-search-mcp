@@ -696,6 +696,16 @@ async def generate_citation_map(
                      ./downloads/citation_map_<paper_id>.html.
     Returns:
         Absolute path to the generated HTML file, or an error message.
+
+    Relevance scoring:
+        Papers with an amber ring around them are considered highly relevant to
+        the seed.  When the ``sentence-transformers`` package is installed
+        (``pip install paper-search-mcp[semantic]``), relevance is computed as
+        cosine similarity between each paper's title+abstract embedding and the
+        seed's (threshold 0.70).  Otherwise it falls back to Jaccard similarity
+        over shared concept/field-of-study tags (threshold 0.25).  On first use
+        the semantic model (~80 MB) is downloaded automatically to the
+        Hugging Face cache (~/.cache/huggingface/).
     """
     _SOURCES = {
         "semantic": semantic_searcher,

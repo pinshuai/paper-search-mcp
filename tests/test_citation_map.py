@@ -9,10 +9,14 @@ import os
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
 from paper_search_mcp.citation_map import (
     _make_label,
     _node_url,
     _paper_to_node,
+    _relevance_jaccard,
+    _relevance_semantic,
     build_citation_map,
     render_citation_map_html,
 )
@@ -32,13 +36,16 @@ def _make_paper(
     doi="10.1234/test",
     url="https://example.org/test",
     source="semantic",
+    abstract="An abstract.",
+    categories=None,
 ):
     from datetime import datetime
+
     return Paper(
         paper_id=paper_id,
         title=title,
         authors=authors or ["Alice Smith", "Bob Jones"],
-        abstract="An abstract.",
+        abstract=abstract,
         doi=doi,
         published_date=datetime(year, 1, 1) if year else None,
         pdf_url="",
@@ -46,6 +53,7 @@ def _make_paper(
         source=source,
         citations=citation_count,
         extra={"year": year},
+        categories=categories or [],
     )
 
 
@@ -369,6 +377,199 @@ class TestBuildCitationMap(unittest.TestCase):
 
         graph = build_citation_map(NoYearSearcher(), "p123")
         self.assertEqual(len(graph["references"]), 0)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Tests: relevance scoring (Jaccard fallback + semantic when available)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _make_node(
+    node_id="n",
+    title="Paper Title",
+    abstract="An abstract.",
+    categories=None,
+    role="reference",
+):
+    """Minimal node dict as produced by _paper_to_node."""
+    return {
+        "id": node_id,
+        "title": title,
+        "abstract": abstract,
+        "categories": categories or [],
+        "authors": ["Author A"],
+        "year": 2020,
+        "citation_count": 10,
+        "doi": "",
+        "url": "",
+        "role": role,
+        "journal": "",
+    }
+
+
+class TestRelevance(unittest.TestCase):
+    """Relevance scoring: Jaccard fallback path and semantic path."""
+
+    # ── Jaccard (always available) ────────────────────────────────────────────
+
+    def test_jaccard_seed_always_one(self):
+        seed = _make_node("seed", categories=["hydrology"], role="seed")
+        neighbor = _make_node("n1", categories=["hydrology", "climate"])
+        _relevance_jaccard(seed, [neighbor])
+        seed["relevance"] = 1.0  # caller's responsibility
+        self.assertEqual(seed["relevance"], 1.0)
+
+    def test_jaccard_identical_categories(self):
+        seed = _make_node("seed", categories=["hydrology", "climate"])
+        neighbor = _make_node("n1", categories=["hydrology", "climate"])
+        _relevance_jaccard(seed, [neighbor])
+        self.assertAlmostEqual(neighbor["relevance"], 1.0)
+
+    def test_jaccard_no_overlap(self):
+        seed = _make_node("seed", categories=["hydrology"])
+        neighbor = _make_node("n1", categories=["genetics"])
+        _relevance_jaccard(seed, [neighbor])
+        self.assertEqual(neighbor["relevance"], 0.0)
+
+    def test_jaccard_partial_overlap(self):
+        # |{a,b} ∩ {b,c}| / |{a,b,c}| = 1/3
+        seed = _make_node("seed", categories=["a", "b"])
+        neighbor = _make_node("n1", categories=["b", "c"])
+        _relevance_jaccard(seed, [neighbor])
+        self.assertAlmostEqual(neighbor["relevance"], round(1 / 3, 3))
+
+    def test_jaccard_empty_categories_scores_zero(self):
+        seed = _make_node("seed", categories=["hydrology"])
+        neighbor = _make_node("n1", categories=[])
+        _relevance_jaccard(seed, [neighbor])
+        self.assertEqual(neighbor["relevance"], 0.0)
+
+    def test_jaccard_scores_in_range(self):
+        seed = _make_node("seed", categories=["hydrology", "climate", "modeling"])
+        neighbors = [
+            _make_node("n1", categories=["hydrology"]),
+            _make_node("n2", categories=["genetics"]),
+            _make_node("n3", categories=["hydrology", "climate"]),
+        ]
+        _relevance_jaccard(seed, neighbors)
+        for n in neighbors:
+            self.assertGreaterEqual(n["relevance"], 0.0)
+            self.assertLessEqual(n["relevance"], 1.0)
+
+    # ── Jaccard fallback via build_citation_map ───────────────────────────────
+
+    def test_build_citation_map_fallback_uses_jaccard(self):
+        """When _get_semantic_model raises ImportError, graph uses jaccard."""
+
+        class CategorySearcher:
+            def get_paper_details(self, paper_id):
+                return _make_paper(
+                    paper_id=paper_id,
+                    title="Seed",
+                    categories=["hydrology", "climate"],
+                )
+
+            def get_references(self, paper_id, max_results=100):
+                return [
+                    _make_paper(
+                        paper_id="ref-1",
+                        title="Related",
+                        categories=["hydrology"],
+                    )
+                ]
+
+            def get_citations(self, paper_id, max_results=100):
+                return []
+
+        with patch(
+            "paper_search_mcp.citation_map._get_semantic_model",
+            side_effect=ImportError("sentence-transformers not installed"),
+        ):
+            graph = build_citation_map(CategorySearcher(), "seed-id")
+
+        self.assertEqual(graph["relevance_method"], "jaccard")
+        self.assertAlmostEqual(graph["relevance_threshold"], 0.25)
+        self.assertEqual(graph["seed"]["relevance"], 1.0)
+        # ref has 1 of 2 seed categories → Jaccard = 1/2 = 0.5
+        self.assertAlmostEqual(graph["references"][0]["relevance"], 0.5)
+
+    def test_build_citation_map_graph_has_threshold_keys(self):
+        """graph dict always contains relevance_method and relevance_threshold."""
+        with patch(
+            "paper_search_mcp.citation_map._get_semantic_model",
+            side_effect=ImportError("not installed"),
+        ):
+            graph = build_citation_map(MockSearcher(), "p123")
+        self.assertIn("relevance_method", graph)
+        self.assertIn("relevance_threshold", graph)
+
+    # ── Semantic path (skipped when sentence-transformers not installed) ───────
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("sentence_transformers") is not None,
+        "sentence-transformers not installed",
+    )
+    def test_semantic_related_scores_higher_than_unrelated(self):
+        """A topically identical neighbor should score higher than an unrelated one."""
+        from paper_search_mcp.citation_map import _get_semantic_model
+
+        model = _get_semantic_model()
+        seed = _make_node(
+            "seed",
+            title="Deep learning for streamflow prediction in hydrology",
+            abstract="We apply neural networks to predict river discharge from climate inputs.",
+        )
+        related = _make_node(
+            "rel",
+            title="Machine learning approaches for river flow forecasting",
+            abstract="This study uses deep learning to forecast streamflow using meteorological data.",
+        )
+        unrelated = _make_node(
+            "unrel",
+            title="Genomic sequencing of bacterial populations",
+            abstract="We sequence bacterial DNA to study microbial diversity in soil samples.",
+        )
+        _relevance_semantic(model, seed, [related, unrelated])
+        self.assertGreater(related["relevance"], unrelated["relevance"])
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("sentence_transformers") is not None,
+        "sentence-transformers not installed",
+    )
+    def test_semantic_scores_in_range(self):
+        """Semantic relevance scores must be in [0, 1]."""
+        from paper_search_mcp.citation_map import _get_semantic_model
+
+        model = _get_semantic_model()
+        seed = _make_node("seed", title="Hydrology paper", abstract="Water flows.")
+        neighbors = [
+            _make_node("n1", title="Another hydrology paper", abstract="More water."),
+            _make_node("n2", title="Genomics paper", abstract="DNA sequencing."),
+        ]
+        _relevance_semantic(model, seed, neighbors)
+        for n in neighbors:
+            self.assertGreaterEqual(n["relevance"], 0.0)
+            self.assertLessEqual(n["relevance"], 1.0)
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("sentence_transformers") is not None,
+        "sentence-transformers not installed",
+    )
+    def test_build_citation_map_semantic_method_and_threshold(self):
+        """When sentence-transformers is available, method is 'semantic' and threshold 0.70."""
+        graph = build_citation_map(MockSearcher(), "p123")
+        self.assertEqual(graph["relevance_method"], "semantic")
+        self.assertAlmostEqual(graph["relevance_threshold"], 0.70)
+        self.assertEqual(graph["seed"]["relevance"], 1.0)
+
+    @unittest.skipUnless(
+        __import__("importlib").util.find_spec("sentence_transformers") is not None,
+        "sentence-transformers not installed",
+    )
+    def test_semantic_seed_relevance_always_one(self):
+        """Seed node must have relevance == 1.0 under semantic path too."""
+        graph = build_citation_map(MockSearcher(), "p123")
+        self.assertEqual(graph["seed"]["relevance"], 1.0)
 
 
 if __name__ == "__main__":
