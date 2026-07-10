@@ -1,6 +1,6 @@
 ---
 name: paper-search
-description: Search, download, and read academic papers from 20+ sources (arXiv, PubMed, Semantic Scholar, CrossRef, etc). Use when the user asks to find papers, search for research, look up academic literature, download a paper PDF, or extract text from a paper.
+description: Search, download, and read academic papers from 20+ sources (arXiv, PubMed, Semantic Scholar, CrossRef, etc), and generate interactive citation maps. Use when the user asks to find papers, search for research, look up academic literature, download a paper PDF, extract text from a paper, or create/generate/visualize a citation map, citation graph, or citation network for a paper.
 ---
 
 # Paper Search
@@ -57,3 +57,26 @@ Optional (env vars): ieee (`IEEE_API_KEY`), acm (`ACM_API_KEY`)
 2. Present results as a table: title, authors, year, source, DOI/URL
 3. If the user wants full text, use `read <source> <paper_id>`
 4. If the user wants the PDF, use `download <source> <paper_id>` and report the saved path
+
+## Citation Map
+
+Generates a self-contained interactive HTML page for one paper: its references
+(papers it cites) and citations (papers that cite it), plotted year vs.
+citation count. No CLI subcommand exists for this yet — it's exposed only as
+an MCP tool, `generate_citation_map(paper_id, source="openalex"|"semantic",
+max_references=50, max_citations=50, output_path="")`, on the
+`feature/citation-map` branch (not yet merged to `main`).
+
+- If the `paper-search-mcp` MCP server is registered and running from that
+  branch, call the `generate_citation_map` tool directly and report the
+  returned HTML path.
+- Otherwise, fall back to invoking the library directly:
+  ```bash
+  uv run --directory <REPO_PATH> python -c "
+  from paper_search_mcp.citation_map import build_citation_map, render_citation_map_html
+  from paper_search_mcp.academic_platforms.openalex import OpenAlexSearcher
+  graph = build_citation_map(OpenAlexSearcher(), '<paper_id>', max_references=50, max_citations=50)
+  print(render_citation_map_html(graph, 'downloads/citation_map.html'))
+  "
+  ```
+  `<REPO_PATH>` must point at a checkout of the `feature/citation-map` branch.

@@ -538,6 +538,7 @@ def _build_html(graph: Dict) -> str:  # noqa: C901 — long but linear
             "journal": n.get("journal", ""),
             "abstract": n.get("abstract", ""),
             "relevance": n.get("relevance", 0.0),
+            "highlighted": bool(n.get("highlighted", False)),
         })
 
     js_edges: List[Dict] = []
@@ -593,6 +594,13 @@ def _build_html(graph: Dict) -> str:  # noqa: C901 — long but linear
         </svg>
         <span>Highly relevant ({relevance_method}, &ge;{relevance_threshold})</span>
       </div>
+      <div class="item" id="legend-highlighted" style="display:none">
+        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="12" cy="12" r="7" fill="white" stroke="#e2e8f0" stroke-width="1.5"/>
+          <circle cx="12" cy="12" r="11.5" fill="none" stroke="#38b2ac" stroke-width="2.5"/>
+        </svg>
+        <span>Modeling approach</span>
+      </div>
     </div>"""
 
     # ── Assemble HTML ({{ }} = literal { } in f-string) ──────────────────────
@@ -640,6 +648,28 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
   box-shadow: 0 1px 3px rgba(0,0,0,0.08);
 }}
 #controls button:hover {{ background: #edf2f7; }}
+#info-panel {{
+  display: none; position: fixed; bottom: 20px; left: 20px;
+  background: white; border: 1px solid #e2e8f0; border-radius: 10px;
+  padding: 14px 16px; max-width: 380px; max-height: 60vh; overflow-y: auto;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.13); z-index: 9998; font-size: 13px;
+  line-height: 1.5; color: #2d3748;
+}}
+#info-panel .ip-title {{ font-weight: 700; font-size: 14px; margin-bottom: 4px; color: #1a202c; }}
+#info-panel .ip-meta  {{ font-size: 12px; color: #718096; margin-bottom: 8px; }}
+#info-panel .ip-abstract {{ font-size: 12px; color: #4a5568; margin-bottom: 10px; line-height: 1.45; }}
+#info-panel .ip-link {{
+  display: inline-block; padding: 5px 12px;
+  background: #2f6fed; color: white; border-radius: 5px;
+  text-decoration: none; font-size: 12px; font-weight: 600;
+}}
+#info-panel .ip-link:hover {{ background: #2458c8; }}
+#info-panel .ip-close {{
+  position: absolute; top: 8px; right: 10px;
+  background: none; border: none; font-size: 16px; cursor: pointer;
+  color: #a0aec0; line-height: 1;
+}}
+#info-panel .ip-close:hover {{ color: #4a5568; }}
 </style>
 </head>
 <body>
@@ -656,6 +686,13 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
     <button id="btn-rs" title="Reset view">&#8635;</button>
   </div>
   <div id="tooltip"></div>
+  <div id="info-panel">
+    <button class="ip-close" id="ip-close-btn" title="Close">&#10005;</button>
+    <div class="ip-title" id="ip-title"></div>
+    <div class="ip-meta" id="ip-meta"></div>
+    <div class="ip-abstract" id="ip-abstract"></div>
+    <a class="ip-link" id="ip-link" href="#" target="_blank" rel="noopener noreferrer">Open paper &#8599;</a>
+  </div>
 </div>
 <script>
 (function () {{
@@ -665,6 +702,10 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
   var BASE = {BASE};
   var SEED_IDX = {seed_idx};
   var RELEVANCE_THRESHOLD = {relevance_threshold};
+
+  if (NODES.some(function(n) {{ return n.highlighted; }})) {{
+    document.getElementById('legend-highlighted').style.display = 'flex';
+  }}
 
   var canvas = document.getElementById('citation-canvas');
   var ctx = canvas.getContext('2d');
@@ -729,6 +770,14 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
   function drawNode(i) {{
     var n = NODES[i];
     var cx = scx(n.bx), cy = scy(n.by);
+    // Teal ring for user-highlighted papers (outermost, so it stacks over amber)
+    if (n.highlighted) {{
+      ctx.beginPath();
+      ctx.arc(cx, cy, n.r + 9, 0, Math.PI * 2);
+      ctx.strokeStyle = '#38b2ac';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }}
     // Amber ring for highly-relevant papers (threshold injected from Python)
     if (n.relevance >= RELEVANCE_THRESHOLD && n.role !== 'seed') {{
       ctx.beginPath();
@@ -893,10 +942,38 @@ body {{ background: #f0f2f5; font-family: Arial, sans-serif; height: 100vh; disp
     canvas.style.cursor = hoveredIdx >= 0 ? 'pointer' : 'default';
   }});
 
+  var infoPanel  = document.getElementById('info-panel');
+  var ipTitle    = document.getElementById('ip-title');
+  var ipMeta     = document.getElementById('ip-meta');
+  var ipAbstract = document.getElementById('ip-abstract');
+  var ipLink     = document.getElementById('ip-link');
+  document.getElementById('ip-close-btn').addEventListener('click', function () {{
+    infoPanel.style.display = 'none';
+  }});
+
   canvas.addEventListener('click', function (e) {{
     var rect = canvas.getBoundingClientRect();
     var idx = hitTest(e.clientX - rect.left, e.clientY - rect.top);
-    if (idx >= 0 && NODES[idx].url) window.open(NODES[idx].url, '_blank');
+    if (idx < 0) {{ infoPanel.style.display = 'none'; return; }}
+    var n = NODES[idx];
+    var au = n.authors.slice(0, 5).join(', ');
+    if (n.authors.length > 5) au += ' et al.';
+    var metaParts = [];
+    if (n.year) metaParts.push(n.year);
+    if (n.journal) metaParts.push('• ' + n.journal);
+    metaParts.push('• ' + n.citation_count + ' citation' + (n.citation_count !== 1 ? 's' : ''));
+    ipTitle.textContent = n.title;
+    ipMeta.innerHTML = escHtml(au) + '<br>' + escHtml(metaParts.join(' '));
+    ipAbstract.textContent = n.abstract ? n.abstract.slice(0, 300) + (n.abstract.length > 300 ? '…' : '') : '';
+    ipAbstract.style.display = n.abstract ? 'block' : 'none';
+    if (n.url) {{
+      ipLink.href = n.url;
+      ipLink.style.display = 'inline-block';
+      window.open(n.url, '_blank', 'noopener,noreferrer');
+    }} else {{
+      ipLink.style.display = 'none';
+    }}
+    infoPanel.style.display = 'block';
   }});
 
   // ── Button controls ──────────────────────────────────────────────────────
